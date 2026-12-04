@@ -32,6 +32,8 @@ const streams = new Map();
 // tabId -> observation state shown in the popup.
 const tabs = new Map();
 let mode = "block";
+// Mute the page's player while it plays an ad that got through (src/mute.js).
+let muteAds = true;
 // Channels whose ads play normally, synced through the user's Firefox account.
 let allowedChannels = new Set();
 // Timing of every media playlist request, kept in memory and added to exports.
@@ -72,6 +74,8 @@ function sessionFields() {
     requestTypes: [],
     adActive: false,
     badgeShown: false,
+    // The page's player was told to mute for an ad that got through.
+    adMuted: false,
     adKind: null,
     adStartedAt: null,
     lastAdReasons: [],
@@ -94,6 +98,7 @@ function getTab(tabId) {
 // arrive before the event that triggered this, and blocking needs them.
 function resetSession(tab) {
   if (tab.badgeShown) setBadge(tab.tabId, "");
+  // The page is going away; a new one starts unmuted.
   Object.assign(tab, sessionFields());
 }
 
@@ -482,6 +487,15 @@ function adVerdict(outcome) {
   return outcome.action === "fallback-native" ? "leaked" : "blocked";
 }
 
+// Tells the page's content script when an ad starts and stops reaching the
+// player. `immediate` unmutes without waiting for the buffered ad to play out.
+function setAdMuted(tab, muted, immediate = false) {
+  if (tab.adMuted === muted || tab.tabId < 0) return;
+  tab.adMuted = muted;
+  log(`${muted ? "muting" : "unmuting"} ${tab.channel} tab=${tab.tabId}`);
+  browser.tabs.sendMessage(tab.tabId, { type: "adAudio", mute: muted, immediate }).catch(() => {});
+}
+
 const BADGE_BY_AD_KIND = { stitched: "AD", client: "MAF" };
 const BADGE_COLOR_BY_VERDICT = { blocked: BADGE_GREEN, shown: BADGE_GREY, leaked: BADGE_RED };
 
@@ -499,6 +513,7 @@ async function updateAdState(tab, analysis, outcome) {
     setBadge(tab.tabId, "");
     tab.badgeShown = false;
   }
+  setAdMuted(tab, muteAds && analysis.adAtLiveEdge && verdict === "leaked");
   if (analysis.adKind === tab.adKind) return;
   const now = Date.now();
   const tabInfo = await describeTab(tab.tabId);
@@ -637,6 +652,7 @@ browser.runtime.onMessage.addListener(async (message) => {
       return {
         mode,
         logMode,
+        muteAds,
         allowedChannels: [...allowedChannels].sort(),
         ring: { count: Ring.items.length, bytes: Ring.bytes },
         lastDump,
@@ -645,6 +661,11 @@ browser.runtime.onMessage.addListener(async (message) => {
         tab: tab ? tabSnapshot(tab) : null,
       };
     }
+    case "setMuteAds":
+      muteAds = Boolean(message.muteAds);
+      await browser.storage.local.set({ muteAds });
+      if (!muteAds) for (const tab of tabs.values()) setAdMuted(tab, false, true);
+      return { muteAds };
     case "export":
       return { exported: await exportCaptures() };
     case "clear":
@@ -724,7 +745,7 @@ async function openReport(tabId) {
     "",
     "---",
     `Twitch Block Delta ${browser.runtime.getManifest().version} · ${browserInfo.name} ${browserInfo.version} · ${platform.os}`,
-    `Mode: ${mode} · Logging: ${logMode}`,
+    `Mode: ${mode} · Logging: ${logMode} · Mute ads that get through: ${muteAds ? "on" : "off"}`,
   ];
   if (tab?.channel) {
     const s = tab.session;
@@ -739,9 +760,10 @@ async function openReport(tabId) {
   await browser.tabs.create({ url: url.href });
 }
 
-Promise.all([Capture.load(), browser.storage.local.get(["mode", "logMode"]), browser.storage.sync.get("allowedChannels")]).then(([, stored, synced]) => {
+Promise.all([Capture.load(), browser.storage.local.get(["mode", "logMode", "muteAds"]), browser.storage.sync.get("allowedChannels")]).then(([, stored, synced]) => {
   allowedChannels = new Set(synced.allowedChannels ?? []);
   setLogMode(stored.logMode);
   if (stored.mode === "observe" || stored.mode === "block") mode = stored.mode;
+  if (typeof stored.muteAds === "boolean") muteAds = stored.muteAds;
   log(`ready (${mode} mode)`);
 });

@@ -85,3 +85,9 @@ select {
   color: #fff;
   font-weight: 600;
 }
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}

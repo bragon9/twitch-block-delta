@@ -48,6 +48,17 @@ Firefox account.
 - **Observe only**: passes everything through unchanged and probes other player
   types during ads. Use it to capture raw ad data.
 
+### Muting ads that get through
+
+When an ad can't be blocked (a red **AD** badge), the player is muted until the
+ad has played, and the popup says **Ad showing (muted)**. The player runs a few
+seconds behind what it downloads, so it unmutes once it has played past
+everything it had buffered when the ad stopped arriving (at most 30s later).
+A player you had already muted stays muted; if you unmute it during the ad, it
+stays unmuted for the rest of that break. Ads on allowed channels and in
+Observe only keep their sound. Turn it off with **Mute ads that get through**
+in Settings.
+
 ### Logging
 
 - **Off** (default): nothing is recorded and the `[delta]` console lines stop.
@@ -152,6 +163,7 @@ segments from two sessions).
 | `src/blocker.js` | Keeps each channel's backup sessions and rewrites media playlists |
 | `src/background.js` | Wires it into `webRequest.filterResponseData`; logging |
 | `src/session.js` | Per-tab session stats shown in the popup |
+| `src/mute.js` | Content script that mutes the player during an ad that got through |
 | `src/playlist.js` | Playlist parsing and ad detection |
 | `src/probe.js` | Twitch API calls; ad-break probes in Observe mode |
 | `src/capture.js`, `src/delta.js` | Persistent capture storage (Always) |
