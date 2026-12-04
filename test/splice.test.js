@@ -161,9 +161,10 @@ test("a stream that has ended gets no prefetch hints", () => {
   eq(text.trimEnd().split("\n").at(-1), "#EXT-X-ENDLIST", "last line");
 });
 
-test("no backup and no live segments yields nothing to splice", () => {
-  const { text } = lib.spliceMediaPlaylist(fixture("mid-ad-native"), null, lib.newSpliceMemory());
-  eq(text, null, "text");
+test("no backup and no live segments falls back to the page's playlist", () => {
+  const { text, stats } = lib.spliceMediaPlaylist(fixture("mid-ad-native"), null, lib.newSpliceMemory());
+  eq(stats.fallback, true, "fallback");
+  eq(text, fixture("mid-ad-native"), "unchanged");
 });
 
 test("stripAdMarkers removes the client ad marker and nothing else", () => {
@@ -310,6 +311,72 @@ test("a hole after the player stopped polling is not a loss", () => {
   const polling = lib.newSpliceMemory();
   lib.spliceMediaPlaylist(allAdNative, playlist(90, range(90, 99)), polling, 0);
   eq(lib.spliceMediaPlaylist(allAdNative, playlist(104, range(104, 113)), polling, 2_000).stats.lost, 4, "lost");
+});
+
+// Real case (day9tv): every backup opened during a pre-roll got its own
+// pre-roll, so the page's ad played. When live video came back the output
+// jumped from the ad's numbers (0-27) to live numbers (3903) with no
+// discontinuity, and the player never resumed.
+test("after the page's own ad playlist, live output carries on from its numbers", () => {
+  const memory = lib.newSpliceMemory();
+  const preroll = playlist(0, ads(28), { base: "https://native.example/" });
+  const backupAd = playlist(0, ads(26), { base: "https://a.example/" });
+  const fallback = lib.spliceMediaPlaylist(preroll, [backupAd], memory);
+  eq(fallback.stats.fallback, true, "fallback");
+  eq(fallback.text, preroll, "page playlist passed on unchanged");
+  eq(fallback.stats.outWindow, [0, 27], "numbers the player was given");
+
+  const resumed = lib.spliceMediaPlaylist(playlist(0, [...ads(28), 3903], { base: "https://native.example/" }), [backupAd], memory);
+  const parsed = lib.parseMediaPlaylist(resumed.text);
+  eq(resumed.stats.fallback, false, "live again");
+  eq(parsed.mediaSequence, 28, "numbering continues after the ad");
+  eq(segmentUrls(resumed.text), ["live-3903.mp4"], "live segment");
+  eq(parsed.segments[0].discontinuity, true, "discontinuity before it");
+  eq(resumed.text.includes("#EXT-X-DISCONTINUITY-SEQUENCE:1"), true, "the ad's discontinuity counted");
+  eq(lib.analyzeMedia(resumed.text).isAd, false, "no ad markup");
+
+  // Later polls, from another rendition too, keep the same numbers.
+  const later = lib.spliceMediaPlaylist(playlist(0, [...ads(28), 3903, 3904, 3905], { base: "https://native.example/" }), null, memory);
+  eq(later.stats.outWindow, [28, 30], "same numbering");
+  const other = lib.spliceMediaPlaylist(playlist(3900, range(3900, 3905), { base: "https://b.example/" }), null, lib.newSpliceMemory(memory.session));
+  eq(other.stats.outWindow, [28, 30], "other rendition agrees, without segments from before the resume");
+  // Once the first live segment scrolls out, so does its discontinuity.
+  const scrolled = lib.spliceMediaPlaylist(playlist(3904, range(3904, 3910), { base: "https://native.example/" }), null, memory);
+  eq(lib.parseMediaPlaylist(scrolled.text).mediaSequence, 29, "media sequence");
+  eq(scrolled.text.includes("#EXT-X-DISCONTINUITY\n"), false, "no discontinuity in the window");
+  eq(scrolled.text.includes("#EXT-X-DISCONTINUITY-SEQUENCE:2"), true, "discontinuity sequence counts it");
+});
+
+// Real case (zorthas): splicing ran out of live segments mid-break, the page's
+// ad played, and live output came back numbered 40 below what the ad had
+// reached, so the player sat waiting for numbers it thought it had played.
+test("the numbers never go back across the page's own ad playlist", () => {
+  const memory = lib.newSpliceMemory();
+  lib.spliceMediaPlaylist(allAdNative, playlist(90, range(90, 99)), memory);
+  // Every source is in an ad; Twitch's own numbering for the page is behind ours.
+  const adOnly = playlist(60, ads(10), { base: "https://native.example/" });
+  const fallback = lib.spliceMediaPlaylist(adOnly, [playlist(0, ads(5))], memory);
+  eq(fallback.stats.fallback, true, "fallback");
+  eq(fallback.stats.outWindow, [100, 109], "shifted past what the player had");
+  eq(lib.parseMediaPlaylist(fallback.text).mediaSequence, 100, "media sequence rewritten");
+  const longer = lib.spliceMediaPlaylist(playlist(60, ads(12), { base: "https://native.example/" }), null, memory);
+  eq(longer.stats.outWindow, [100, 111], "same shift while the ad lasts");
+
+  const resumed = lib.spliceMediaPlaylist(playlist(60, [...ads(12), 140, 141], { base: "https://native.example/" }), null, memory);
+  eq(resumed.stats.outWindow, [112, 113], "carries on from the ad");
+  eq(resumed.stats.lost, 0, "the ad isn't a loss");
+  eq(memory.session.gaps, [], "no gap");
+  eq(lib.parseMediaPlaylist(resumed.text).segments[0].discontinuity, true, "discontinuity before live");
+});
+
+test("live segments the player had before the page's playlist took over aren't repeated", () => {
+  const memory = lib.newSpliceMemory();
+  lib.spliceMediaPlaylist(allAdNative, playlist(90, range(90, 99)), memory);
+  lib.spliceMediaPlaylist(playlist(200, ads(3), { base: "https://native.example/" }), [null], memory);
+  // A backup comes back with a window reaching back before the ad.
+  const { stats } = lib.spliceMediaPlaylist(playlist(200, ads(4), { base: "https://native.example/" }), playlist(95, range(95, 104)), memory);
+  eq(stats.window, [100, 104], "only what the player hasn't had");
+  eq(stats.outWindow, [203, 207], "numbered after the ad");
 });
 
 results.join("\n");

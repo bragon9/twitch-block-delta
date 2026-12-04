@@ -179,9 +179,16 @@ const LOSS_POLL_GAP_MS = 10_000;
 // renditions: the player can switch quality at any time, so a hole in one
 // rendition's history may have been filled by another. `gaps` lists lost live
 // sequence ranges [first, last]; `newestOut` is the newest live sequence
-// delivered and `lastOutAt` when the last playlist was.
+// delivered and `lastOutAt` when the last playlist was. `lastOut` is the highest
+// media sequence number the player has been given, whatever its source.
+//
+// When nothing live exists anywhere the page's own (ad) playlist goes to the
+// player, under Twitch's numbering for the session. `fallback` describes the
+// numbers that gave it, and `anchor` where live output resumed afterwards:
+// output continues from the ad's numbers, after a discontinuity, instead of
+// jumping back to live numbering the player can't follow.
 function newSpliceSession() {
-  return { gaps: [], newestOut: null, lastOutAt: null };
+  return { gaps: [], newestOut: null, lastOutAt: null, lastOut: null, fallback: null, anchor: null };
 }
 
 // memory: per-stream state kept across calls, created by newSpliceMemory().
@@ -198,6 +205,27 @@ function lostBefore(gaps, seq) {
 
 function isLost(gaps, seq) {
   return gaps.some(([first, last]) => seq >= first && seq <= last);
+}
+
+// The page's own playlist, for when no source has anything live. Its numbers are
+// shifted, if needed, so they never go back from what the player already has;
+// the shift holds for the whole stretch so the numbering stays stable.
+function fallbackPlaylist(nativeText, native, session) {
+  const fallback = session.fallback ?? {
+    shift: Math.max(0, (session.lastOut ?? -Infinity) + 1 - native.mediaSequence),
+    nextOut: null,
+    discontinuities: 0,
+  };
+  session.fallback = fallback;
+  const first = native.mediaSequence + fallback.shift;
+  const next = first + native.segments.length;
+  fallback.nextOut = Math.max(fallback.nextOut ?? next, next);
+  // How many discontinuities the player has passed by the newest segment.
+  const sequence = Number(nativeText.match(/^#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)$/m)?.[1] ?? 0);
+  fallback.discontinuities = sequence + native.segments.filter((s) => s.discontinuity).length;
+  session.lastOut = Math.max(session.lastOut ?? -Infinity, fallback.nextOut - 1);
+  const text = fallback.shift ? nativeText.replace(/^#EXT-X-MEDIA-SEQUENCE:\d+$/m, `#EXT-X-MEDIA-SEQUENCE:${first}`) : nativeText;
+  return { text, outWindow: native.segments.length ? [first, next - 1] : null };
 }
 
 // True when every number strictly between a and b is lost.
@@ -259,8 +287,12 @@ function spliceMediaPlaylist(nativeText, backupTexts, memory, now = null) {
     if (seg.isLive && seg.liveSeq !== null) bySeq.set(seg.liveSeq, { seg, source: native });
   }
   // A number declared lost stays lost, even if a source turns up with it later,
-  // so the output's numbering never changes under the player.
-  for (const seq of [...bySeq.keys()]) if (isLost(gaps, seq)) bySeq.delete(seq);
+  // so the output's numbering never changes under the player. Numbers before
+  // live output resumed after the page's own playlist were never given to the
+  // player under the current numbering, so they stay out too.
+  for (const seq of [...bySeq.keys()]) {
+    if (isLost(gaps, seq) || (session.anchor && seq < session.anchor.seq)) bySeq.delete(seq);
+  }
 
   const stats = {
     adSegmentsDropped: native.segments.filter((s) => !s.isLive).length,
@@ -274,8 +306,17 @@ function spliceMediaPlaylist(nativeText, backupTexts, memory, now = null) {
     outWindow: null,
     gapTrimmed: false,
     lost: 0,
+    fallback: false,
   };
-  if (bySeq.size === 0) return { text: null, stats };
+  if (bySeq.size === 0) {
+    const fallback = fallbackPlaylist(nativeText, native, session);
+    stats.fallback = true;
+    stats.outWindow = fallback.outWindow;
+    return { text: fallback.text, stats };
+  }
+  // Live output resumes after the player was given the page's own playlist.
+  const resuming = session.fallback !== null;
+  if (resuming) gaps.length = 0;
 
   // The newest run with no hole, so the player never waits on a segment that
   // doesn't exist. A hole right after what the player already has means no
@@ -284,15 +325,28 @@ function spliceMediaPlaylist(nativeText, backupTexts, memory, now = null) {
   const seqs = [...bySeq.keys()].sort((a, b) => a - b);
   let start = runStart(seqs, gaps);
   const polling = now === null || session.lastOutAt === null || now - session.lastOutAt <= LOSS_POLL_GAP_MS;
-  const hole = session.newestOut === null ? 0 : seqs[start] - session.newestOut - 1;
+  // Right after the page's own playlist, the hole is the ad the player saw.
+  const hole = session.newestOut === null || resuming ? 0 : seqs[start] - session.newestOut - 1;
   if (hole > 0 && hole <= MAX_LOST_SEGMENTS && polling) {
     addGap(gaps, session.newestOut + 1, seqs[start] - 1);
     stats.lost = hole;
     start = runStart(seqs, gaps);
   }
+  // Live segments the player had before the page's playlist took over aren't
+  // repeated under the new numbers.
+  if (resuming && session.newestOut !== null) {
+    const fresh = seqs.findIndex((seq) => seq > session.newestOut);
+    if (fresh > start) start = fresh;
+  }
   stats.gapTrimmed = start > 0;
   const window = seqs.slice(Math.max(start, seqs.length - MAX_WINDOW_SEGMENTS));
   stats.window = [window[0], window.at(-1)];
+  if (resuming) {
+    // Carry on from the numbers the page's playlist gave, after a discontinuity.
+    session.anchor = { seq: window[0], out: session.fallback.nextOut, discontinuities: session.fallback.discontinuities };
+    session.fallback = null;
+    session.newestOut = window.at(-1);
+  }
   // The newest number the player has been given, in any rendition. It never
   // moves back, even when a source briefly drops out and the window ends
   // earlier than last time.
@@ -300,12 +354,16 @@ function spliceMediaPlaylist(nativeText, backupTexts, memory, now = null) {
   session.lastOutAt = now;
 
   // Output numbers skip lost numbers, so they stay contiguous across a loss.
-  const outSeq = (seq) => seq - lostBefore(gaps, seq);
+  const { anchor } = session;
+  const outSeq = (seq) => (anchor ? anchor.out + seq - anchor.seq : seq) - lostBefore(gaps, seq);
   stats.outWindow = [outSeq(window[0]), outSeq(window.at(-1))];
-  // A discontinuity sits before the first segment after each loss; the count of
-  // those that have scrolled out of the window is the discontinuity sequence.
-  const afterLoss = (seq) => gaps.some(([, last]) => last === seq - 1);
-  const discontinuitySequence = gaps.filter(([, last]) => last + 1 < window[0]).length;
+  session.lastOut = Math.max(session.lastOut ?? -Infinity, stats.outWindow[1]);
+  // A discontinuity sits before the first segment after each loss, and before
+  // the first after the page's own playlist; the count of those that have
+  // scrolled out of the window is the discontinuity sequence.
+  const afterLoss = (seq) => gaps.some(([, last]) => last === seq - 1) || anchor?.seq === seq;
+  const discontinuitySequence =
+    gaps.filter(([, last]) => last + 1 < window[0]).length + (anchor ? anchor.discontinuities + (anchor.seq < window[0] ? 1 : 0) : 0);
 
   const out = ["#EXTM3U"];
   const header = native.header.length ? native.header : usable.find((b) => b.header.length)?.header ?? [];

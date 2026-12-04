@@ -205,7 +205,8 @@ async function rewriteMediaPlaylist(url, nativeText, variant, usherParams) {
     })),
     pool: results.length ? { size: backupPool(variant.channel).backups.length, events: poolEvents } : null,
   };
-  if (text === null) return { ...base, text: nativeText, action: "fallback-native" };
+  // The page's own playlist, renumbered only if it would go back.
+  if (stats.fallback) return { ...base, text, action: "fallback-native" };
   // The output always ends at the newest live segment any playlist has, so with
   // a backup in hand nothing live is missing even when it supplied no segments.
   let action = "renumber";

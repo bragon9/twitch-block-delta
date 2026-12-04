@@ -140,7 +140,9 @@ segments from two sessions).
   page is told to draw an ad). The marker is removed.
 - If no backup comes through, ad segments are dropped and the player waits
   at the live edge. The ad is only shown when there is nothing live at all to
-  serve (e.g. a pre-roll with no backup).
+  serve (e.g. a pre-roll with no backup). When live video comes back, its
+  numbering carries on from the ad's, after an `#EXT-X-DISCONTINUITY`, so the
+  player resumes instead of waiting for numbers it thinks it has played.
 
 | File | Role |
 | --- | --- |
