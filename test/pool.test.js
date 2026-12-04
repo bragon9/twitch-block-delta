@@ -4,7 +4,7 @@ ObjC.import("Foundation");
 const root = $.NSProcessInfo.processInfo.environment.objectForKey("DELTA_ROOT").js;
 const read = (path) => $.NSString.stringWithContentsOfFileEncodingError(`${root}/${path}`, $.NSUTF8StringEncoding, null).js;
 const lib = (0, eval)(
-  `${read("src/playlist.js")}\n${read("src/splice.js")}\n${read("src/blocker.js")}\n;({ planPool, MAX_BACKUPS, BACKUP_OPEN_INTERVAL_MS, BACKUP_STUCK_MS })`,
+  `${read("src/playlist.js")}\n${read("src/splice.js")}\n${read("src/blocker.js")}\n;({ planPool, MAX_BACKUPS, BACKUP_OPEN_INTERVAL_MS, BACKUP_STUCK_MS, BACKUP_PREROLL_MS })`,
 );
 
 const results = [];
@@ -57,6 +57,7 @@ test("closes a backup that failed, freeing its slot", () => {
 
 test("closes a backup only once it has been in an ad too long", () => {
   const p = pool(1);
+  p.backups[0].beenLive = true;
   eq(lib.planPool(p, polled(p, [false]), true, T0).close.length, 0, "ad just started");
   eq(p.backups[0].adSince, T0, "ad timer started");
   eq(lib.planPool(p, polled(p, [false]), true, T0 + lib.BACKUP_STUCK_MS).close.length, 0, "at the limit");
@@ -69,6 +70,26 @@ test("a backup back on live resets its ad timer", () => {
   lib.planPool(p, polled(p, [true]), true, T0 + 5_000);
   eq(p.backups[0].adSince, null, "reset");
   eq(lib.planPool(p, polled(p, [false]), true, T0 + lib.BACKUP_STUCK_MS + 10_000).close.length, 0, "timer restarted");
+});
+
+// Real case: every backup opened during a break started with a 60-70s pre-roll,
+// and each was closed at 60s, just before it would have gone live, for a
+// replacement that started a pre-roll of its own.
+test("a new backup is given longer to get through its pre-roll", () => {
+  const p = pool(1);
+  lib.planPool(p, polled(p, [false]), false, T0);
+  const atStuck = lib.planPool(p, polled(p, [false]), false, T0 + lib.BACKUP_STUCK_MS + 10_000);
+  eq(atStuck.close.length, 0, "kept past the usual limit");
+  const past = lib.planPool(p, polled(p, [false]), false, T0 + lib.BACKUP_PREROLL_MS + 1);
+  eq(past.close.map((c) => c.reason), ["stuck in its pre-roll"], "closed once its pre-roll runs too long");
+});
+
+test("once a backup has been live, a later ad gets the usual limit", () => {
+  const p = pool(1);
+  lib.planPool(p, polled(p, [true]), false, T0);
+  lib.planPool(p, polled(p, [false]), false, T0 + 1_000);
+  const plan = lib.planPool(p, polled(p, [false]), false, T0 + 1_000 + lib.BACKUP_STUCK_MS + 1);
+  eq(plan.close.map((c) => c.reason), ["stuck in an ad"], "closed");
 });
 
 results.join("\n");

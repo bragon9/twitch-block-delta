@@ -131,7 +131,9 @@ segments from two sessions).
   playlist contributes whatever live segments it has, and when none of them has
   the newest live segment another backup session is opened (at most one every
   3s, up to 6 per channel). A backup that fails, or stays in an ad for over a
-  minute, is closed; one unused for 5 minutes is too.
+  minute, is closed; one unused for 5 minutes is too. A new backup opens with
+  its own pre-roll, often over a minute long, so until it has been live once it
+  gets 3 minutes instead: a replacement would only start another pre-roll.
 - If every source was in an ad over the same stretch, those live segments don't
   exist anywhere. They are skipped with an `#EXT-X-DISCONTINUITY`, and the
   numbering carries on without them, so the player keeps its buffer instead of
