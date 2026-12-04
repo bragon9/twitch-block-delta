@@ -7,6 +7,7 @@ const addError = document.getElementById("add-error");
 const logModeEl = document.getElementById("log-mode");
 const logNoteEl = document.getElementById("log-note");
 const summaryEl = document.getElementById("summary");
+const muteAdsEl = document.getElementById("mute-ads");
 
 function el(tag, props = {}, children = []) {
   const node = Object.assign(document.createElement(tag), props);
@@ -56,6 +57,11 @@ for (const name of ["block", "observe"]) {
   });
 }
 
+muteAdsEl.addEventListener("change", async () => {
+  await browser.runtime.sendMessage({ type: "setMuteAds", muteAds: muteAdsEl.checked });
+  refresh();
+});
+
 logModeEl.addEventListener("change", async () => {
   await browser.runtime.sendMessage({ type: "setLogMode", logMode: logModeEl.value });
   refresh();
@@ -75,6 +81,7 @@ async function refresh() {
   for (const name of ["block", "observe"]) {
     document.getElementById(`mode-${name}`).setAttribute("aria-checked", String(state.mode === name));
   }
+  muteAdsEl.checked = state.muteAds;
   if (logModeEl.value !== state.logMode) logModeEl.value = state.logMode;
   logNoteEl.textContent = logNote(state);
   // Stored captures only exist after "Always" logging; the in-memory buffer only

@@ -41,7 +41,7 @@ function streamState(tab, mode) {
     if (mode === "observe") return { text: "Ad (Observe only)", tone: "ad" };
     if (tab.loadedAllowed) return { text: "Ad playing (allowed)", tone: "idle" };
     const action = tab.lastBlock?.action;
-    if (action === "fallback-native") return { text: "Ad showing", tone: "ad" };
+    if (action === "fallback-native") return { text: tab.adMuted ? "Ad showing (muted)" : "Ad showing", tone: "ad" };
     if (action === "strip-ad") return { text: "Waiting for live", tone: "warn" };
     return { text: "Ad blocked", tone: "ok" };
   }

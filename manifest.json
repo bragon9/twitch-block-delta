@@ -41,6 +41,13 @@
     ],
     "persistent": true
   },
+  "content_scripts": [
+    {
+      "matches": ["*://*.twitch.tv/*"],
+      "js": ["src/mute.js"],
+      "all_frames": true
+    }
+  ],
   "options_ui": {
     "page": "options/options.html"
   },
