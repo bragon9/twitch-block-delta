@@ -4,7 +4,7 @@ ObjC.import("Foundation");
 const root = $.NSProcessInfo.processInfo.environment.objectForKey("DELTA_ROOT").js;
 const read = (path) => $.NSString.stringWithContentsOfFileEncodingError(`${root}/${path}`, $.NSUTF8StringEncoding, null).js;
 const lib = (0, eval)(
-  `${read("src/playlist.js")}\n${read("src/splice.js")}\n${read("src/blocker.js")}\n;({ planPool, MAX_BACKUPS, BACKUP_OPEN_INTERVAL_MS, BACKUP_STUCK_MS, BACKUP_PREROLL_MS })`,
+  `${read("src/playlist.js")}\n${read("src/splice.js")}\n${read("src/blocker.js")}\n;({ planPool, planWarm, MAX_BACKUPS, BACKUP_OPEN_INTERVAL_MS, BACKUP_STUCK_MS, BACKUP_PREROLL_MS, WARM_POLL_MS, WARM_PREROLL_POLL_MS, WARM_RETRY_MS })`,
 );
 
 const results = [];
@@ -24,7 +24,7 @@ function eq(actual, expected, label) {
 
 const T0 = 1_000_000;
 function pool(count, lastOpenedAt = T0 - lib.BACKUP_OPEN_INTERVAL_MS) {
-  return { backups: Array.from({ length: count }, (_, i) => ({ id: i + 1, adSince: null })), lastOpenedAt };
+  return { backups: Array.from({ length: count }, (_, i) => ({ id: i + 1, adSince: null })), lastOpenedAt, warm: { polling: false, lastOpenedAt: 0 } };
 }
 const polled = (p, edges) => p.backups.map((backup, i) => ({ backup, error: null, liveAtEdge: edges[i] }));
 
@@ -90,6 +90,53 @@ test("once a backup has been live, a later ad gets the usual limit", () => {
   lib.planPool(p, polled(p, [false]), false, T0 + 1_000);
   const plan = lib.planPool(p, polled(p, [false]), false, T0 + 1_000 + lib.BACKUP_STUCK_MS + 1);
   eq(plan.close.map((c) => c.reason), ["stuck in an ad"], "closed");
+});
+
+// Real case: a mid-roll tied to the viewer put every logged-in backup into the
+// same 90s ad. The anonymous warm backup is kept alongside them.
+test("the warm backup does not take a logged-in backup's slot", () => {
+  const p = pool(lib.MAX_BACKUPS - 1);
+  p.backups.push({ id: 99, adSince: null, warm: true, beenLive: true });
+  eq(lib.planPool(p, polled(p, Array(lib.MAX_BACKUPS).fill(false)), false, T0).open, true, "one slot still free");
+});
+
+test("a warm backup that is live covers the break", () => {
+  const p = pool(1);
+  p.backups.push({ id: 99, adSince: null, warm: true, beenLive: true });
+  eq(lib.planPool(p, polled(p, [false, true]), false, T0).open, false, "nothing more opened");
+});
+
+test("the warm backup sits through a whole mid-roll", () => {
+  const p = pool(0);
+  p.backups.push({ id: 99, adSince: null, warm: true, beenLive: true });
+  lib.planPool(p, polled(p, [false]), false, T0);
+  eq(lib.planPool(p, polled(p, [false]), false, T0 + 90_000).close.length, 0, "kept through a 90s ad");
+  eq(lib.planPool(p, polled(p, [false]), false, T0 + lib.BACKUP_PREROLL_MS + 1).close.map((c) => c.reason), ["stuck in an ad"], "closed only past the long limit");
+});
+
+test("opens a warm backup when there is none, at most once per retry interval", () => {
+  const p = pool(0, 0);
+  eq(lib.planWarm(p, undefined, T0), "open", "none yet");
+  p.warm.lastOpenedAt = T0;
+  eq(lib.planWarm(p, undefined, T0 + lib.WARM_RETRY_MS - 1), null, "just failed");
+  eq(lib.planWarm(p, undefined, T0 + lib.WARM_RETRY_MS), "open", "retry");
+});
+
+test("polls the warm backup more often until it has been live", () => {
+  const p = pool(0);
+  const warm = { warm: true, settled: true, beenLive: false, lastUsedAt: T0 };
+  eq(lib.planWarm(p, warm, T0 + lib.WARM_PREROLL_POLL_MS - 1), null, "too soon");
+  eq(lib.planWarm(p, warm, T0 + lib.WARM_PREROLL_POLL_MS), "poll", "in its pre-roll");
+  warm.beenLive = true;
+  eq(lib.planWarm(p, warm, T0 + lib.WARM_PREROLL_POLL_MS), null, "live: polled less often");
+  eq(lib.planWarm(p, warm, T0 + lib.WARM_POLL_MS), "poll", "live");
+});
+
+test("does not poll a warm backup still starting, or one already being polled", () => {
+  const p = pool(0);
+  eq(lib.planWarm(p, { warm: true, settled: false, lastUsedAt: 0 }, T0), null, "starting");
+  p.warm.polling = true;
+  eq(lib.planWarm(p, { warm: true, settled: true, lastUsedAt: 0 }, T0), null, "in flight");
 });
 
 results.join("\n");

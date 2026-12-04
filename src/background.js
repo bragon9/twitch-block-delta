@@ -336,6 +336,8 @@ async function onMedia(details, text, record) {
     const started = performance.now();
     outcome = await rewriteMediaPlaylist(details.url, text, variant, getTab(details.tabId).usherParams);
     outcome.rewriteMs = Math.round(performance.now() - started);
+    const tab = getTab(details.tabId);
+    if (variant && variant.channel === tab.channel && variant.playerType === tab.playerType) keepWarm(details.tabId, variant, tab.usherParams);
   }
   if (record) {
     Object.assign(record, {
@@ -350,6 +352,19 @@ async function onMedia(details, text, record) {
   }
   observeMedia(details, text, variant, outcome, waitedMs).catch((err) => console.error("[delta]", err));
   return outcome?.text ?? text;
+}
+
+// Keeps the channel's anonymous backup going in the background (see blocker.js).
+// Fire-and-forget: the player never waits for it.
+function keepWarm(tabId, variant, usherParams) {
+  tendWarmBackup(variant, usherParams)
+    .then(async (events) => {
+      for (const e of events) {
+        await record({ kind: "warm", tabId, channel: variant.channel, variant: variant.name, ...e });
+        log(`warm backup ${e.warm} ${variant.channel}: ${e.event}${e.reason ? ` (${e.reason})` : ""}${e.prerollMs != null ? ` after ${Math.round(e.prerollMs / 1000)}s` : ""}`);
+      }
+    })
+    .catch((err) => console.error("[delta]", err));
 }
 
 async function observeMedia(details, text, variant, outcome, waitedMs) {
@@ -410,7 +425,7 @@ async function observeMedia(details, text, variant, outcome, waitedMs) {
         error: outcome.error ?? null,
         backupVariant: outcome.backupVariant ?? null,
         backupAuth: outcome.backupAuth ?? null,
-        backups: outcome.backups?.map((b) => ({ id: b.id, variant: b.variant, auth: b.auth, liveAtEdge: b.liveAtEdge, error: b.error })) ?? null,
+        backups: outcome.backups?.map((b) => ({ id: b.id, variant: b.variant, auth: b.auth, warm: b.warm, liveAtEdge: b.liveAtEdge, error: b.error })) ?? null,
         pool: outcome.pool ?? null,
         rewriteMs: outcome.rewriteMs,
         chain: `output:${details.url}`,

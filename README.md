@@ -145,6 +145,17 @@ segments from two sessions).
   minute, is closed; one unused for 5 minutes is too. A new backup opens with
   its own pre-roll, often over a minute long, so until it has been live once it
   gets 3 minutes instead: a replacement would only start another pre-roll.
+- **Logged-in backups can share your ad.** When Twitch ties an ad to you as a
+  viewer, every new logged-in session starts that same ad over, so none of them
+  can help. While you watch a channel, the extension therefore also keeps one
+  **anonymous** backup open in the background (no login, no cookies). It is
+  polled every 10s until it is past its own pre-roll, then every 30s, so it is
+  already live when a break starts, and it is merged with the others like any
+  backup. It does not count toward the 6, sits through a whole mid-roll (3
+  minutes) instead of being closed after one, and is replaced if it fails or
+  goes unused for 5 minutes. If it doesn't offer your exact rendition (e.g.
+  1440p) it is kept but can't fill in; the log says which renditions it has,
+  and choosing one of those in the player lets it.
 - If every source was in an ad over the same stretch, those live segments don't
   exist anywhere. They are skipped with an `#EXT-X-DISCONTINUITY`, and the
   numbering carries on without them, so the player keeps its buffer instead of
