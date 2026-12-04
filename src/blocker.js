@@ -18,6 +18,10 @@ const MAX_BACKUPS = 6;
 const BACKUP_OPEN_INTERVAL_MS = 3_000;
 // A backup whose newest segment has been an ad this long is closed, to free its slot.
 const BACKUP_STUCK_MS = 60_000;
+// Every new backup opens with its own pre-roll, often over a minute long. Closing
+// it then only starts a new one's pre-roll, so until a backup has been live once
+// it gets this long instead.
+const BACKUP_PREROLL_MS = 3 * 60_000;
 
 // channel -> { backups: [...], lastOpenedAt } for that channel's backup sessions.
 const backupPools = new Map();
@@ -46,7 +50,7 @@ function backupPool(channel) {
 // Starts a new playback session for the channel. Returns at once; `ready`
 // settles when its master playlist is in.
 function openBackup(pool, channel, usherParams, reason) {
-  const backup = { id: nextBackupId++, openedAt: Date.now(), lastUsedAt: Date.now(), ready: null, settled: false, adSince: null, reason };
+  const backup = { id: nextBackupId++, openedAt: Date.now(), lastUsedAt: Date.now(), ready: null, settled: false, adSince: null, beenLive: false, reason };
   backup.ready = (async () => {
     const oauth = await getTwitchOAuth();
     const token = await fetchAccessToken(channel, BACKUP_PLAYER_TYPE, oauth);
@@ -125,9 +129,14 @@ function planPool(pool, polled, nativeLiveAtEdge, now) {
       close.push({ backup, reason: error });
       continue;
     }
-    if (liveAtEdge) backup.adSince = null;
-    else backup.adSince ??= now;
-    if (backup.adSince !== null && now - backup.adSince > BACKUP_STUCK_MS) close.push({ backup, reason: "stuck in an ad" });
+    if (liveAtEdge) {
+      backup.adSince = null;
+      backup.beenLive = true;
+    } else backup.adSince ??= now;
+    const limit = backup.beenLive ? BACKUP_STUCK_MS : BACKUP_PREROLL_MS;
+    if (backup.adSince !== null && now - backup.adSince > limit) {
+      close.push({ backup, reason: backup.beenLive ? "stuck in an ad" : "stuck in its pre-roll" });
+    }
   }
   // Any source that can supply the live edge right now is enough.
   const covered = nativeLiveAtEdge || polled.some((p) => !p.error && p.liveAtEdge);
@@ -205,7 +214,8 @@ async function rewriteMediaPlaylist(url, nativeText, variant, usherParams) {
     })),
     pool: results.length ? { size: backupPool(variant.channel).backups.length, events: poolEvents } : null,
   };
-  if (text === null) return { ...base, text: nativeText, action: "fallback-native" };
+  // The page's own playlist, renumbered only if it would go back.
+  if (stats.fallback) return { ...base, text, action: "fallback-native" };
   // The output always ends at the newest live segment any playlist has, so with
   // a backup in hand nothing live is missing even when it supplied no segments.
   let action = "renumber";
