@@ -8,6 +8,13 @@
 //
 // Once a stream has been spliced, its output is always numbered by live sequence,
 // because Twitch's own numbering for that session is offset by the ad segments.
+//
+// A backup that doesn't offer the player's rendition can stand in with another
+// one: live sequence numbers are shared by every rendition of a stream, so its
+// segments fill the same numbers. Its segments are only used where no source of
+// the player's rendition has that number, and every switch between the two
+// renditions gets a discontinuity and its own init segment, the same way Twitch
+// switches to and from the ads it stitches in (which are in their own codec).
 
 const MAX_WINDOW_SEGMENTS = 20;
 const REGENERATED_HEADER_TAGS = new Set([
@@ -187,9 +194,18 @@ const LOSS_POLL_GAP_MS = 10_000;
 // numbers that gave it, and `anchor` where live output resumed afterwards:
 // output continues from the ad's numbers, after a discontinuity, instead of
 // jumping back to live numbering the player can't follow.
+//
+// `kinds` records, for each live sequence delivered, whether it came from the
+// player's rendition ("main") or a stand-in, so a number never changes rendition
+// under the player; `switches` lists the numbers where the kind changed, each of
+// which carries a discontinuity.
 function newSpliceSession() {
-  return { gaps: [], newestOut: null, lastOutAt: null, lastOut: null, fallback: null, anchor: null };
+  return { gaps: [], newestOut: null, lastOutAt: null, lastOut: null, fallback: null, anchor: null, kinds: new Map(), switches: [] };
 }
+const MAIN = "main";
+const STAND_IN = "stand-in";
+// How far behind the newest delivered number `kinds` is kept.
+const KINDS_KEPT = 200;
 
 // memory: per-stream state kept across calls, created by newSpliceMemory().
 // Pass the same session to every rendition of a playback session.
@@ -259,32 +275,47 @@ function liveAtEdge(parsed) {
   return Boolean(newest?.isLive && parsed.prefetchSafe && !parsed.ended);
 }
 
-// `backupTexts`: playlists of the same rendition from other playback sessions
-// (null, one, or an array; entries may be null). None is assumed ad-free: each
-// contributes whatever live segments it has. `now`: the time in ms, or null to
-// skip the check that the player has been polling.
+// `backupTexts`: playlists from other playback sessions (null, one, or an
+// array; entries may be null). Each is the playlist text of the player's
+// rendition, or { text, standIn } where `standIn` names the other rendition it
+// is from. None is assumed ad-free: each contributes whatever live segments it
+// has. `now`: the time in ms, or null to skip the check that the player has
+// been polling.
 function spliceMediaPlaylist(nativeText, backupTexts, memory, now = null) {
-  const texts = Array.isArray(backupTexts) ? backupTexts : [backupTexts];
+  const inputs = (Array.isArray(backupTexts) ? backupTexts : [backupTexts]).map((b) => (typeof b === "string" ? { text: b, standIn: null } : b));
   const native = parseMediaPlaylist(nativeText);
-  const backups = texts.map((text) => (text ? parseMediaPlaylist(text, { assumeFreshSession: true }) : null));
+  native.kind = MAIN;
+  const backups = inputs.map((input) => {
+    if (!input?.text) return null;
+    const parsed = parseMediaPlaylist(input.text, { assumeFreshSession: true });
+    parsed.kind = input.standIn ? STAND_IN : MAIN;
+    parsed.standIn = input.standIn ?? null;
+    return parsed;
+  });
   const usable = backups.filter(Boolean);
   const unresolved = resolveNativeLiveSeqs(native, memory);
   const { session } = memory;
   const { gaps } = session;
+  session.kinds ??= new Map();
+  session.switches ??= [];
+  const { kinds } = session;
 
   const lastNativeLive = native.segments.filter((s) => s.isLive && s.liveSeq !== null).at(-1);
   if (lastNativeLive) memory.liveInit = lastNativeLive.map;
-  else if (!memory.liveInit) memory.liveInit = usable.flatMap((b) => b.segments).find((s) => s.isLive)?.map ?? null;
+  else if (!memory.liveInit) memory.liveInit = usable.filter((b) => b.kind === MAIN).flatMap((b) => b.segments).find((s) => s.isLive)?.map ?? null;
 
-  // Native segments win; backups fill the numbers the ad took, earlier backups first.
+  // Native segments win; backups of the player's rendition fill the numbers the
+  // ad took, earlier backups first; stand-ins fill what is left. A number
+  // already given to the player keeps the kind it had.
   const bySeq = new Map();
-  for (const backup of [...usable].reverse()) {
-    for (const seg of backup.segments) {
-      if (seg.isLive && seg.liveSeq !== null) bySeq.set(seg.liveSeq, { seg, source: backup });
+  const ranked = [...usable.filter((b) => b.kind === STAND_IN).reverse(), ...usable.filter((b) => b.kind === MAIN).reverse(), native];
+  for (const source of ranked) {
+    for (const seg of source.segments) {
+      if (!seg.isLive || seg.liveSeq === null) continue;
+      const pinned = kinds.get(seg.liveSeq);
+      if (pinned && pinned !== source.kind) continue;
+      bySeq.set(seg.liveSeq, { seg, source });
     }
-  }
-  for (const seg of native.segments) {
-    if (seg.isLive && seg.liveSeq !== null) bySeq.set(seg.liveSeq, { seg, source: native });
   }
   // A number declared lost stays lost, even if a source turns up with it later,
   // so the output's numbering never changes under the player. Numbers before
@@ -295,6 +326,8 @@ function spliceMediaPlaylist(nativeText, backupTexts, memory, now = null) {
   }
 
   const stats = {
+    fromStandIn: 0,
+    standIn: null,
     adSegmentsDropped: native.segments.filter((s) => !s.isLive).length,
     backupAdSegments: usable.length ? usable.reduce((n, b) => n + b.segments.filter((s) => !s.isLive).length, 0) : null,
     backups: backups.map((b) => (b ? { adSegments: b.segments.filter((s) => !s.isLive).length, liveAtEdge: liveAtEdge(b) } : null)),
@@ -316,7 +349,10 @@ function spliceMediaPlaylist(nativeText, backupTexts, memory, now = null) {
   }
   // Live output resumes after the player was given the page's own playlist.
   const resuming = session.fallback !== null;
-  if (resuming) gaps.length = 0;
+  if (resuming) {
+    gaps.length = 0;
+    session.switches.length = 0;
+  }
 
   // The newest run with no hole, so the player never waits on a segment that
   // doesn't exist. A hole right after what the player already has means no
@@ -353,20 +389,31 @@ function spliceMediaPlaylist(nativeText, backupTexts, memory, now = null) {
   session.newestOut = Math.max(session.newestOut ?? -Infinity, window.at(-1));
   session.lastOutAt = now;
 
+  // Each number keeps the kind it is first delivered as; a change of kind from
+  // the number before is a switch of rendition.
+  for (const seq of window) {
+    if (kinds.has(seq)) continue;
+    const kind = bySeq.get(seq).source.kind;
+    kinds.set(seq, kind);
+    if (kinds.has(seq - 1) && kinds.get(seq - 1) !== kind) session.switches.push(seq);
+  }
+  for (const seq of kinds.keys()) if (seq < session.newestOut - KINDS_KEPT) kinds.delete(seq);
+
   // Output numbers skip lost numbers, so they stay contiguous across a loss.
   const { anchor } = session;
   const outSeq = (seq) => (anchor ? anchor.out + seq - anchor.seq : seq) - lostBefore(gaps, seq);
   stats.outWindow = [outSeq(window[0]), outSeq(window.at(-1))];
   session.lastOut = Math.max(session.lastOut ?? -Infinity, stats.outWindow[1]);
-  // A discontinuity sits before the first segment after each loss, and before
-  // the first after the page's own playlist; the count of those that have
-  // scrolled out of the window is the discontinuity sequence.
-  const afterLoss = (seq) => gaps.some(([, last]) => last === seq - 1) || anchor?.seq === seq;
-  const discontinuitySequence =
-    gaps.filter(([, last]) => last + 1 < window[0]).length + (anchor ? anchor.discontinuities + (anchor.seq < window[0] ? 1 : 0) : 0);
+  // A discontinuity sits before the first segment after each loss, before the
+  // first after the page's own playlist, and at each switch of rendition; the
+  // count of those that have scrolled out of the window is the discontinuity
+  // sequence.
+  const breaks = new Set([...gaps.map(([, last]) => last + 1), ...session.switches]);
+  if (anchor) breaks.add(anchor.seq);
+  const discontinuitySequence = (anchor ? anchor.discontinuities : 0) + [...breaks].filter((seq) => seq < window[0]).length;
 
   const out = ["#EXTM3U"];
-  const header = native.header.length ? native.header : usable.find((b) => b.header.length)?.header ?? [];
+  const header = native.header.length ? native.header : (usable.find((b) => b.kind === MAIN && b.header.length) ?? usable.find((b) => b.header.length))?.header ?? [];
   out.push(...header);
   const targetDuration = Math.max(native.targetDuration, ...usable.map((b) => b.targetDuration), 1);
   out.push(`#EXT-X-TARGETDURATION:${targetDuration}`);
@@ -378,12 +425,13 @@ function spliceMediaPlaylist(nativeText, backupTexts, memory, now = null) {
   let currentMap = null;
   for (const seq of window) {
     const { seg, source } = bySeq.get(seq);
-    if (afterLoss(seq)) {
+    if (breaks.has(seq)) {
       out.push("#EXT-X-DISCONTINUITY");
       currentMap = null;
     }
     // Backup init segments are byte-identical to the page's, so reuse the page's.
-    const map = source === native ? seg.map : memory.liveInit ?? seg.map;
+    // A stand-in's are of its own rendition.
+    const map = source === native || source.kind === STAND_IN ? seg.map : memory.liveInit ?? seg.map;
     if (map && map !== currentMap) {
       out.push(`#EXT-X-MAP:URI="${map}"`);
       currentMap = map;
@@ -392,13 +440,20 @@ function spliceMediaPlaylist(nativeText, backupTexts, memory, now = null) {
     out.push(`#EXTINF:${seg.extinf}`, seg.url);
     if (source === native) stats.fromNative++;
     else stats.fromBackup++;
+    if (source.kind === STAND_IN) {
+      stats.fromStandIn++;
+      stats.standIn = source.standIn;
+    }
   }
 
   // Prefetch hints describe the segments after a playlist's newest one, so they
   // are only valid if that playlist supplied our newest segment and nothing
   // (like the start of an ad) sits between that segment and the hints.
   const tail = bySeq.get(window.at(-1));
-  const tailOk = tail.source.segments.at(-1) === tail.seg && tail.source.prefetchSafe && !native.ended;
+  // A stand-in's hints are of its own codec: if the player's rendition is back
+  // in the next playlist, a prefetched one would be appended to the player's
+  // buffer with no discontinuity before it (decode error #3000).
+  const tailOk = tail.source.segments.at(-1) === tail.seg && tail.source.prefetchSafe && tail.source.kind !== STAND_IN && !native.ended;
   stats.prefetch = !tailOk ? "dropped" : tail.source === native ? "native" : "backup";
   if (tailOk) {
     for (const url of tail.source.prefetch) out.push(`#EXT-X-TWITCH-PREFETCH:${url}`);

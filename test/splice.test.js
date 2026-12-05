@@ -379,4 +379,56 @@ test("live segments the player had before the page's playlist took over aren't r
   eq(stats.outWindow, [203, 207], "numbered after the ad");
 });
 
+// Real case (wintergaming, 1440p60 HEVC): every logged-in backup had the
+// viewer's ad, and the only live source, an anonymous session, had no 1440p60.
+// Its 1080p60 stands in; Twitch's own ads switch codec the same way.
+const standIn = (index, items) => ({
+  text: playlist(index, items, { base: "https://anon.example/" }).replaceAll("https://init.example/live.mp4", "https://init.example/stand-in.mp4"),
+  standIn: "1080p60",
+});
+const discontinuityBefore = (text) => lib.parseMediaPlaylist(text).segments.filter((s) => s.discontinuity).map((s) => s.url.replace(/^.*\//, ""));
+
+test("a stand-in rendition fills what no source of the player's rendition has", () => {
+  const memory = lib.newSpliceMemory();
+  lib.spliceMediaPlaylist(playlist(90, range(90, 99), { base: "https://native.example/" }), [], memory);
+  const native = playlist(91, [...range(91, 99), "ad", "ad"], { base: "https://native.example/" });
+  const loggedIn = playlist(91, [...range(91, 99), "ad", "ad"], { base: "https://b.example/" });
+  const { text, stats } = lib.spliceMediaPlaylist(native, [loggedIn, standIn(92, range(92, 101))], memory);
+  eq(stats.window, [91, 101], "window");
+  eq(stats.fallback, false, "no fallback to the ad");
+  eq([stats.fromStandIn, stats.standIn], [2, "1080p60"], "stand-in segments");
+  eq(segmentUrls(text).slice(-3), ["live-99.mp4", "live-100.mp4", "live-101.mp4"], "urls");
+  eq(lib.parseMediaPlaylist(text).segments.slice(-3).map((s) => s.url.split("/")[2]), ["native.example", "anon.example", "anon.example"], "only the missing ones from the stand-in");
+  eq(discontinuityBefore(text), ["live-100.mp4"], "discontinuity at the switch");
+  eq(lib.parseMediaPlaylist(text).segments.at(-1).map, "https://init.example/stand-in.mp4", "stand-in's own init segment");
+  eq(text.includes("#EXT-X-TWITCH-PREFETCH"), false, "no prefetch of the stand-in's codec");
+  eq(lib.analyzeMedia(text).isAd, false, "no ad markup");
+});
+
+test("a number keeps its rendition, and switching back gets a discontinuity too", () => {
+  const memory = lib.newSpliceMemory();
+  const native = playlist(91, [...range(91, 99), "ad", "ad"], { base: "https://native.example/" });
+  lib.spliceMediaPlaylist(native, [standIn(92, range(92, 101))], memory);
+  // A backup of the player's rendition turns up with 100-103.
+  const fresh = playlist(94, range(94, 103), { base: "https://b.example/" });
+  const { text, stats } = lib.spliceMediaPlaylist(native, [fresh, standIn(93, range(93, 102))], memory);
+  eq(stats.window, [91, 103], "window");
+  const hosts = lib.parseMediaPlaylist(text).segments.slice(-4).map((s) => s.url.split("/")[2]);
+  eq(hosts, ["anon.example", "anon.example", "b.example", "b.example"], "100-101 stay stand-in");
+  eq(discontinuityBefore(text), ["live-100.mp4", "live-102.mp4"], "both switches marked");
+  eq(lib.parseMediaPlaylist(text).segments.at(-1).map, "https://init.example/live.mp4", "player's init restated");
+  eq(text.includes("#EXT-X-TWITCH-PREFETCH:https://b.example/next.mp4"), true, "prefetch back once the edge is the player's rendition");
+
+  // Both switches scroll out of the window: the discontinuity sequence counts them.
+  const later = lib.spliceMediaPlaylist(playlist(300, range(103, 112), { base: "https://native.example/" }), [], memory);
+  eq(later.stats.window, [103, 112], "later window");
+  eq(later.text.includes("#EXT-X-DISCONTINUITY\n"), false, "no discontinuity in the window");
+  eq(later.text.includes("#EXT-X-DISCONTINUITY-SEQUENCE:2"), true, "both counted");
+});
+
+test("plain-text backups are still the player's rendition", () => {
+  const { stats } = lib.spliceMediaPlaylist(allAdNative, [playlist(90, range(90, 99)), { text: playlist(90, range(90, 99)), standIn: null }], lib.newSpliceMemory());
+  eq([stats.fromBackup, stats.fromStandIn], [10, 0], "no stand-in");
+});
+
 results.join("\n");

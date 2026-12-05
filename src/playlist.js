@@ -282,6 +282,15 @@ function redactMaster(text) {
 // Multitrack masters can list the same resolution in several codecs, so match on
 // the stable id and codecs together; name-only is a fallback. Returns null rather
 // than an arbitrary rendition, since splicing a different codec breaks playback.
+// The rendition a backup that lacks the player's can offer instead: the best
+// video rendition no bigger than the player's, else the smallest there is.
+function pickStandIn(variants, wanted) {
+  const video = variants.filter((v) => v.resolution).sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
+  if (!video.length) return null;
+  if (!wanted?.bandwidth) return video[0];
+  return video.find((v) => (v.bandwidth || 0) <= wanted.bandwidth) ?? video.at(-1);
+}
+
 function pickVariant(variants, wanted) {
   if (!wanted) return variants[0] || null;
   const sameId = (v) => (wanted.stableId && v.stableId === wanted.stableId) || v.name === wanted.name;

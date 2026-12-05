@@ -4,7 +4,7 @@ ObjC.import("Foundation");
 const root = $.NSProcessInfo.processInfo.environment.objectForKey("DELTA_ROOT").js;
 const read = (path) => $.NSString.stringWithContentsOfFileEncodingError(`${root}/${path}`, $.NSUTF8StringEncoding, null).js;
 const lib = (0, eval)(
-  `${read("src/playlist.js")}\n${read("src/splice.js")}\n${read("src/blocker.js")}\n;({ planPool, planWarm, MAX_BACKUPS, BACKUP_OPEN_INTERVAL_MS, BACKUP_STUCK_MS, BACKUP_PREROLL_MS, WARM_POLL_MS, WARM_PREROLL_POLL_MS, WARM_RETRY_MS })`,
+  `${read("src/playlist.js")}\n${read("src/splice.js")}\n${read("src/blocker.js")}\n;({ planPool, planWarm, MAX_BACKUPS, BACKUP_OPEN_INTERVAL_MS, BACKUP_STUCK_MS, BACKUP_PREROLL_MS, WARM_POLL_MS, WARM_PREROLL_POLL_MS, WARM_RETRY_MS, WARM_BACKUPS })`,
 );
 
 const results = [];
@@ -24,7 +24,7 @@ function eq(actual, expected, label) {
 
 const T0 = 1_000_000;
 function pool(count, lastOpenedAt = T0 - lib.BACKUP_OPEN_INTERVAL_MS) {
-  return { backups: Array.from({ length: count }, (_, i) => ({ id: i + 1, adSince: null })), lastOpenedAt, warm: { polling: false, lastOpenedAt: 0 } };
+  return { backups: Array.from({ length: count }, (_, i) => ({ id: i + 1, adSince: null })), lastOpenedAt, warm: { lastOpenedAt: 0 } };
 }
 const polled = (p, edges) => p.backups.map((backup, i) => ({ backup, error: null, liveAtEdge: edges[i] }));
 
@@ -114,29 +114,34 @@ test("the warm backup sits through a whole mid-roll", () => {
   eq(lib.planPool(p, polled(p, [false]), false, T0 + lib.BACKUP_PREROLL_MS + 1).close.map((c) => c.reason), ["stuck in an ad"], "closed only past the long limit");
 });
 
-test("opens a warm backup when there is none, at most once per retry interval", () => {
+test("opens warm backups up to the limit, at most one per retry interval", () => {
   const p = pool(0, 0);
-  eq(lib.planWarm(p, undefined, T0), "open", "none yet");
+  eq(lib.planWarm(p, [], T0).open, true, "none yet");
   p.warm.lastOpenedAt = T0;
-  eq(lib.planWarm(p, undefined, T0 + lib.WARM_RETRY_MS - 1), null, "just failed");
-  eq(lib.planWarm(p, undefined, T0 + lib.WARM_RETRY_MS), "open", "retry");
+  const one = [{ warm: true, settled: true, beenLive: false, lastUsedAt: T0 }];
+  eq(lib.planWarm(p, one, T0 + lib.WARM_RETRY_MS - 1).open, false, "second one not right after the first");
+  eq(lib.planWarm(p, one, T0 + lib.WARM_RETRY_MS).open, true, "second one later");
+  const full = Array.from({ length: lib.WARM_BACKUPS }, () => ({ warm: true, settled: true, lastUsedAt: T0 }));
+  eq(lib.planWarm(p, full, T0 + lib.WARM_RETRY_MS).open, false, "enough open");
+  eq(lib.WARM_BACKUPS, 2, "two warm backups");
 });
 
-test("polls the warm backup more often until it has been live", () => {
+test("polls a warm backup more often until it has been live", () => {
   const p = pool(0);
   const warm = { warm: true, settled: true, beenLive: false, lastUsedAt: T0 };
-  eq(lib.planWarm(p, warm, T0 + lib.WARM_PREROLL_POLL_MS - 1), null, "too soon");
-  eq(lib.planWarm(p, warm, T0 + lib.WARM_PREROLL_POLL_MS), "poll", "in its pre-roll");
+  eq(lib.planWarm(p, [warm], T0 + lib.WARM_PREROLL_POLL_MS - 1).poll.length, 0, "too soon");
+  eq(lib.planWarm(p, [warm], T0 + lib.WARM_PREROLL_POLL_MS).poll.length, 1, "in its pre-roll");
   warm.beenLive = true;
-  eq(lib.planWarm(p, warm, T0 + lib.WARM_PREROLL_POLL_MS), null, "live: polled less often");
-  eq(lib.planWarm(p, warm, T0 + lib.WARM_POLL_MS), "poll", "live");
+  eq(lib.planWarm(p, [warm], T0 + lib.WARM_PREROLL_POLL_MS).poll.length, 0, "live: polled less often");
+  eq(lib.planWarm(p, [warm], T0 + lib.WARM_POLL_MS).poll.length, 1, "live");
 });
 
 test("does not poll a warm backup still starting, or one already being polled", () => {
   const p = pool(0);
-  eq(lib.planWarm(p, { warm: true, settled: false, lastUsedAt: 0 }, T0), null, "starting");
-  p.warm.polling = true;
-  eq(lib.planWarm(p, { warm: true, settled: true, lastUsedAt: 0 }, T0), null, "in flight");
+  const starting = { warm: true, settled: false, lastUsedAt: 0 };
+  const inFlight = { warm: true, settled: true, polling: true, lastUsedAt: 0 };
+  const due = { warm: true, settled: true, lastUsedAt: 0 };
+  eq(lib.planWarm(p, [starting, inFlight, due], T0).poll, [due], "only the one due");
 });
 
 results.join("\n");
