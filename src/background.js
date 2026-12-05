@@ -305,6 +305,7 @@ async function onMaster(details, text) {
       stableId: v.stableId,
       resolution: v.resolution,
       codecs: v.codecs,
+      bandwidth: v.bandwidth,
       // Decided per playback session: switching between blocking and not
       // mid-stream would break the renumbered sequence the player is following.
       allowed: allowedChannels.has(channel),
@@ -425,7 +426,7 @@ async function observeMedia(details, text, variant, outcome, waitedMs) {
         error: outcome.error ?? null,
         backupVariant: outcome.backupVariant ?? null,
         backupAuth: outcome.backupAuth ?? null,
-        backups: outcome.backups?.map((b) => ({ id: b.id, variant: b.variant, auth: b.auth, warm: b.warm, liveAtEdge: b.liveAtEdge, error: b.error })) ?? null,
+        backups: outcome.backups?.map((b) => ({ id: b.id, variant: b.variant, standIn: b.standIn, auth: b.auth, warm: b.warm, liveAtEdge: b.liveAtEdge, error: b.error })) ?? null,
         pool: outcome.pool ?? null,
         rewriteMs: outcome.rewriteMs,
         chain: `output:${details.url}`,
@@ -439,6 +440,7 @@ async function observeMedia(details, text, variant, outcome, waitedMs) {
           ...base,
           backupId: backup.id,
           backupVariant: backup.variant,
+          standIn: backup.standIn,
           backupAuth: backup.auth,
           liveAtEdge: backup.liveAtEdge,
           chain: `backup:${backup.url}`,

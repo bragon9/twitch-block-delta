@@ -450,7 +450,10 @@ function spliceMediaPlaylist(nativeText, backupTexts, memory, now = null) {
   // are only valid if that playlist supplied our newest segment and nothing
   // (like the start of an ad) sits between that segment and the hints.
   const tail = bySeq.get(window.at(-1));
-  const tailOk = tail.source.segments.at(-1) === tail.seg && tail.source.prefetchSafe && !native.ended;
+  // A stand-in's hints are of its own codec: if the player's rendition is back
+  // in the next playlist, a prefetched one would be appended to the player's
+  // buffer with no discontinuity before it (decode error #3000).
+  const tailOk = tail.source.segments.at(-1) === tail.seg && tail.source.prefetchSafe && tail.source.kind !== STAND_IN && !native.ended;
   stats.prefetch = !tailOk ? "dropped" : tail.source === native ? "native" : "backup";
   if (tailOk) {
     for (const url of tail.source.prefetch) out.push(`#EXT-X-TWITCH-PREFETCH:${url}`);

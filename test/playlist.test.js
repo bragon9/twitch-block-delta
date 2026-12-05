@@ -4,7 +4,7 @@ ObjC.import("Foundation");
 const root = $.NSProcessInfo.processInfo.environment.objectForKey("DELTA_ROOT").js;
 const read = (path) => $.NSString.stringWithContentsOfFileEncodingError(`${root}/${path}`, $.NSUTF8StringEncoding, null).js;
 const lib = (0, eval)(
-  `${read("src/playlist.js")}\n;({ parseAttributes, parseMaster, analyzeMedia, playlistSignature, redactMaster, pickVariant })`,
+  `${read("src/playlist.js")}\n;({ parseAttributes, parseMaster, analyzeMedia, playlistSignature, redactMaster, pickVariant, pickStandIn })`,
 );
 
 const results = [];
@@ -113,6 +113,18 @@ test("signature ignores segment churn but not markup", () => {
 
 test("redactMaster hides the viewer IP", () => {
   eq(lib.redactMaster('#EXT-X-SESSION-DATA:DATA-ID="USER-IP",VALUE="1.2.3.4"'), '#EXT-X-SESSION-DATA:DATA-ID="USER-IP",VALUE="redacted"', "redacted");
+});
+
+// Real case: wintergaming offered logged-in viewers 1440p60 (HEVC), which an
+// anonymous session's master doesn't have.
+test("pickStandIn picks the best rendition no bigger than the player's", () => {
+  const v = (name, bandwidth, resolution = "1x1") => ({ name, bandwidth, resolution });
+  const anon = [v("1080p60", 8042999), v("720p60", 3322199), v("360p30", 627900), v("audio_only", 160000, null)];
+  eq(lib.pickStandIn(anon, { name: "1440p60", bandwidth: 9799458 }).name, "1080p60", "next one down");
+  eq(lib.pickStandIn(anon, { name: "900p60", bandwidth: 5000000 }).name, "720p60", "never bigger");
+  eq(lib.pickStandIn(anon, { name: "tiny", bandwidth: 100 }).name, "360p30", "smallest video, never audio only");
+  eq(lib.pickStandIn(anon, { name: "x" }).name, "1080p60", "best when the player's bandwidth is unknown");
+  eq(lib.pickStandIn([v("audio_only", 160000, null)], { name: "x", bandwidth: 1 }), null, "no video");
 });
 
 test("pickVariant prefers matching codecs and never falls back to another rendition", () => {

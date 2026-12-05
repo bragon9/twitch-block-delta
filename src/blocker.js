@@ -10,17 +10,21 @@
 // merged, and opens another whenever none of them can supply the live edge.
 //
 // Logged-in backups share the viewer's ad: when Twitch ties an ad to the viewer,
-// every new logged-in session starts that same ad over. So while a channel is
-// watched, the pool also keeps one anonymous ("warm") backup open in the
-// background, polled lightly so it is already past its own pre-roll when a
-// break starts.
+// every logged-in session gets that same ad at the same time, and a new one
+// starts it over. So only a couple are kept, and while a channel is watched the
+// pool also keeps two anonymous ("warm") backups open in the background, opened
+// apart and polled lightly so they are already past their own pre-rolls when a
+// break starts. Anonymous sessions may not offer the player's rendition (1440p
+// is for logged-in viewers): such a backup then stands in with its closest
+// lower rendition (see splice.js).
 
 const BACKUP_PLAYER_TYPE = "embed";
 const BACKUP_FETCH_TIMEOUT_MS = 3_000;
 // A backup nothing has used for this long is closed; its token may have expired.
 const BACKUP_IDLE_MS = 5 * 60_000;
-// Upper bound on backups per channel, and on how often a new one is opened.
-const MAX_BACKUPS = 6;
+// Upper bound on logged-in backups per channel, and on how often a new one is
+// opened. They all get the viewer's ads, so more rarely add anything.
+const MAX_BACKUPS = 2;
 const BACKUP_OPEN_INTERVAL_MS = 3_000;
 // A backup whose newest segment has been an ad this long is closed, to free its slot.
 const BACKUP_STUCK_MS = 60_000;
@@ -28,15 +32,18 @@ const BACKUP_STUCK_MS = 60_000;
 // it then only starts a new one's pre-roll, so until a backup has been live once
 // it gets this long instead.
 const BACKUP_PREROLL_MS = 3 * 60_000;
-// The warm backup is polled this often between breaks: more often until it has
+// Warm backups kept per channel.
+const WARM_BACKUPS = 2;
+// A warm backup is polled this often between breaks: more often until it has
 // been live once, so the length of its pre-roll shows in the log.
 const WARM_POLL_MS = 30_000;
 const WARM_PREROLL_POLL_MS = 10_000;
-// After a warm backup fails or is closed, a new one is opened no sooner than this.
+// Warm backups are opened at least this far apart, so their ads don't line up,
+// and one that failed or was closed is replaced no sooner than this.
 const WARM_RETRY_MS = 30_000;
 
 // channel -> { backups: [...], lastOpenedAt, warm } for that channel's backup
-// sessions. `warm` tracks the anonymous backup: { pollingSince, lastOpenedAt }.
+// sessions. `warm` tracks the anonymous backups: { lastOpenedAt }.
 const backupPools = new Map();
 let nextBackupId = 1;
 // Media playlist URL -> splice memory.
@@ -56,7 +63,7 @@ function withTimeout(promise, ms, label) {
 }
 
 function backupPool(channel) {
-  if (!backupPools.has(channel)) backupPools.set(channel, { backups: [], lastOpenedAt: 0, warm: { polling: false, lastOpenedAt: 0 } });
+  if (!backupPools.has(channel)) backupPools.set(channel, { backups: [], lastOpenedAt: 0, warm: { lastOpenedAt: 0 } });
   return backupPools.get(channel);
 }
 
@@ -64,7 +71,7 @@ function backupPool(channel) {
 // settles when its master playlist is in. A warm backup is always anonymous.
 function openBackup(pool, channel, usherParams, reason, warm = false) {
   const now = Date.now();
-  const backup = { id: nextBackupId++, openedAt: now, lastUsedAt: now, ready: null, settled: false, master: null, adSince: null, beenLive: false, liveSince: null, reason, warm };
+  const backup = { id: nextBackupId++, openedAt: now, lastUsedAt: now, ready: null, settled: false, master: null, adSince: null, beenLive: false, liveSince: null, reason, warm, polling: false };
   backup.ready = (async () => {
     const oauth = warm ? null : await getTwitchOAuth();
     const token = await fetchAccessToken(channel, BACKUP_PLAYER_TYPE, oauth);
@@ -82,9 +89,12 @@ function openBackup(pool, channel, usherParams, reason, warm = false) {
   return backup;
 }
 
-// Whether a backup can serve this rendition. Unknown until its master is in.
-function backupHasVariant(backup, variant) {
-  return !backup.master || Boolean(pickVariant(backup.master.variants, variant));
+// The rendition a backup gives for the player's: the same one, else a stand-in.
+function backupRendition(master, variant) {
+  const same = pickVariant(master.variants, variant);
+  if (same) return { rendition: same, standIn: null };
+  const standIn = pickStandIn(master.variants, variant);
+  return { rendition: standIn, standIn: standIn?.name ?? null };
 }
 
 function closeBackup(pool, backup) {
@@ -94,10 +104,10 @@ function closeBackup(pool, backup) {
 
 async function fetchFromBackup(backup, variant) {
   const { master, auth } = await backup.ready;
-  const backupVariant = pickVariant(master.variants, variant);
-  if (!backupVariant) throw new Error(`backup has no ${variant.name} (${variant.codecs})`);
-  const text = await fetchText(backupVariant.url);
-  return { text, url: backupVariant.url, variant: backupVariant.name, auth };
+  const { rendition, standIn } = backupRendition(master, variant);
+  if (!rendition) throw new Error(`backup has no rendition for ${variant.name} (${variant.codecs})`);
+  const text = await fetchText(rendition.url);
+  return { text, url: rendition.url, variant: rendition.name, auth, standIn };
 }
 
 // Fetches this rendition from every backup in the channel's pool. A backup still
@@ -131,12 +141,8 @@ async function fetchBackups(variant, usherParams, events) {
     return poll([backup]);
   };
   if (pool.backups.length === 0) return fresh();
-  // A warm backup without the player's rendition stays open (it is not broken),
-  // but has nothing to give this player.
-  const usable = pool.backups.filter((b) => !b.warm || backupHasVariant(b, variant));
-  if (usable.length === 0) return fresh();
-  const anyReady = usable.some((b) => b.settled);
-  const results = await poll(usable.filter((b) => b.settled || !anyReady));
+  const anyReady = pool.backups.some((b) => b.settled);
+  const results = await poll(pool.backups.filter((b) => b.settled || !anyReady));
   // Every backup failed, typically because their sessions expired: retry once
   // with a new one, so the player still gets a backup this time.
   if (results.every((r) => r.error)) return [...results, ...(await fresh())];
@@ -187,52 +193,56 @@ function noteLiveness(backup, liveAtEdge, now) {
   return "live";
 }
 
-// Decides what keeping the channel's warm backup needs now: "open" one, "poll"
-// it, or nothing (null). `warm` is the pool's warm backup or undefined.
-function planWarm(pool, warm, now) {
-  if (!warm) return now - pool.warm.lastOpenedAt >= WARM_RETRY_MS ? "open" : null;
-  if (!warm.settled || pool.warm.polling) return null;
-  const interval = warm.beenLive ? WARM_POLL_MS : WARM_PREROLL_POLL_MS;
-  return now - warm.lastUsedAt >= interval ? "poll" : null;
+// Decides what keeping the channel's warm backups needs now: whether to open
+// another, and which to poll. `warms` are the pool's warm backups.
+function planWarm(pool, warms, now) {
+  const open = warms.length < WARM_BACKUPS && now - pool.warm.lastOpenedAt >= WARM_RETRY_MS;
+  const poll = warms.filter((warm) => {
+    if (!warm.settled || warm.polling) return false;
+    const interval = warm.beenLive ? WARM_POLL_MS : WARM_PREROLL_POLL_MS;
+    return now - warm.lastUsedAt >= interval;
+  });
+  return { open, poll };
 }
 
 // Called for every playlist of the page's own player in block mode. Opens the
-// channel's warm backup if it has none and polls it now and then, so Twitch
-// keeps the session going and it gets through its pre-roll before a break.
-// Never awaited by the player: resolves to log events ([] when nothing happened).
+// channel's warm backups if it has too few and polls them now and then, so
+// Twitch keeps the sessions going and they get through their pre-rolls before
+// a break. Never awaited by the player: resolves to log events ([] when nothing
+// happened).
 async function tendWarmBackup(variant, usherParams) {
   if (!variant) return [];
   const pool = backupPool(variant.channel);
   const now = Date.now();
   const events = [];
-  let warm = pool.backups.find((b) => b.warm);
-  // Unused since the channel was last watched: its session may have expired.
-  if (warm && now - warm.lastUsedAt > BACKUP_IDLE_MS) {
+  // Unused since the channel was last watched: their sessions may have expired.
+  for (const warm of pool.backups.filter((b) => b.warm && now - b.lastUsedAt > BACKUP_IDLE_MS)) {
     closeBackup(pool, warm);
     events.push({ warm: warm.id, event: "closed", reason: "idle" });
-    warm = undefined;
   }
-  const step = planWarm(pool, warm, now);
-  if (step === "open") {
-    warm = openBackup(pool, variant.channel, usherParams, "warm", true);
+  const { open, poll } = planWarm(pool, pool.backups.filter((b) => b.warm), now);
+  if (open) {
+    const warm = openBackup(pool, variant.channel, usherParams, "warm", true);
     events.push({ warm: warm.id, event: "opened" });
-    return events;
   }
-  if (step !== "poll") return events;
-  pool.warm.polling = true;
+  const polled = await Promise.all(poll.map((warm) => pollWarm(pool, warm, variant, now)));
+  return [...events, ...polled.flat()];
+}
+
+async function pollWarm(pool, warm, variant, now) {
+  const events = [];
+  warm.polling = true;
   warm.lastUsedAt = now;
   try {
-    // The player's rendition if the anonymous session has it, else any, just to
-    // keep the session going and see whether it is past its pre-roll.
-    const hasVariant = backupHasVariant(warm, variant);
-    if (!hasVariant && !warm.missingVariantLogged) {
-      warm.missingVariantLogged = true;
-      events.push({ warm: warm.id, event: "no-matching-rendition", variant: variant.name, codecs: variant.codecs, offered: warm.master.variants.map((v) => v.name) });
+    // The rendition it would give the player, to keep the session going and
+    // see whether it is past its pre-roll.
+    const { rendition, standIn } = backupRendition(warm.master, variant);
+    if (standIn && warm.standInLogged !== standIn) {
+      warm.standInLogged = standIn;
+      events.push({ warm: warm.id, event: "stand-in", standIn, codecs: variant.codecs, offered: warm.master.variants.map((v) => v.name) });
     }
-    const target = hasVariant ? variant : null;
-    const url = (target ? pickVariant(warm.master.variants, target) : warm.master.variants[0])?.url;
-    if (!url) throw new Error("backup has no renditions");
-    const analysis = analyzeMedia(await withTimeout(fetchText(url), BACKUP_FETCH_TIMEOUT_MS, "warm backup"));
+    if (!rendition) throw new Error("backup has no renditions");
+    const analysis = analyzeMedia(await withTimeout(fetchText(rendition.url), BACKUP_FETCH_TIMEOUT_MS, "warm backup"));
     const liveAtEdge = analysis.valid && !analysis.adAtLiveEdge;
     if (noteLiveness(warm, liveAtEdge, Date.now()) === "live") {
       events.push({ warm: warm.id, event: "live", prerollMs: warm.liveSince - warm.openedAt });
@@ -245,7 +255,7 @@ async function tendWarmBackup(variant, usherParams) {
     closeBackup(pool, warm);
     events.push({ warm: warm.id, event: "closed", reason: String(err?.message || err) });
   } finally {
-    pool.warm.polling = false;
+    warm.polling = false;
   }
   return events;
 }
@@ -297,7 +307,12 @@ async function rewriteMediaPlaylist(url, nativeText, variant, usherParams) {
     else error = "rendition unknown (its master playlist was not seen)";
   }
 
-  const { text, stats } = spliceMediaPlaylist(nativeText, results.map((r) => r.text), memory, Date.now());
+  const { text, stats } = spliceMediaPlaylist(
+    nativeText,
+    results.map((r) => (r.text ? { text: r.text, standIn: r.standIn ?? null } : null)),
+    memory,
+    Date.now(),
+  );
   if (variant && results.length) tendPool(variant, usherParams, results, stats, poolEvents);
   const fetched = results.filter((r) => r.text);
   // Only an error when no backup came through; one failing among several is routine.
@@ -309,9 +324,10 @@ async function rewriteMediaPlaylist(url, nativeText, variant, usherParams) {
     backupVariant: fetched[0]?.variant ?? null,
     backupAuth: fetched[0]?.auth ?? null,
     // Every backup playlist this rewrite used, so any splice can be replayed exactly.
-    backups: results.map(({ backup, text: backupText, url: backupUrl, variant: name, auth, error: backupError }, i) => ({
+    backups: results.map(({ backup, text: backupText, url: backupUrl, variant: name, auth, standIn, error: backupError }, i) => ({
       id: backup.id,
       variant: name ?? null,
+      standIn: Boolean(standIn),
       auth: auth ?? null,
       warm: backup.warm,
       url: backupUrl ?? null,
